@@ -8,8 +8,7 @@ from ui_terms import expanded
 
 if __name__ == "__main__":
     st.set_page_config(page_title="Anime recommendations", page_icon="🎬", layout="wide",
-                       initial_sidebar_state="collapsed" if st.session_state.get("recommendation_page") == "Results"
-                       else "expanded")
+                       initial_sidebar_state="expanded")
     # Appliquer le style avant le chargement des bibliothèques et des modèles.
     st.html(Path(__file__).with_name("loading_screen.css"))
     st.html("""
@@ -182,18 +181,9 @@ def afficher():
     titres_pages = ["More Like My Favourites", "MyAnimeList Recommendations", "Results", "Credits"]
     onglet_favoris, onglet_mal, resultats, credits = st.tabs(titres_pages, key="recommendation_page", on_change="rerun")
     page = st.session_state.recommendation_page
-    if page != st.session_state.get("last_sidebar_page"):
-        st.session_state.last_sidebar_page = page
-        if not credits.open:
-            # Streamlit gives the browser's last manual toggle priority over initial_sidebar_state.
-            selector = '[data-testid="stSidebarCollapseButton"] button' if resultats.open else '[data-testid="stExpandSidebarButton"]'
-            st.html(f"""<script>
-                requestAnimationFrame(() => document.querySelector('{selector}')?.click());
-            </script>""", unsafe_allow_javascript=True)
+    precedente = st.session_state.get("last_sidebar_page")
+    st.session_state.last_sidebar_page = page
     if resultats.open or credits.open:
-        for key in ("originality", "min_rating", "methods_displayed", "catalogue_background"):
-            if key in st.session_state:
-                st.session_state[key] = st.session_state[key]
         def ouvrir_conseiller():
             st.session_state.recommendation_page = st.session_state.get("previous_recommendation_page", titres_pages[0])
             st.session_state.open_adviser = True
@@ -205,6 +195,8 @@ def afficher():
             import results_page
             with st.sidebar.container(key="adviser_launcher"):
                 st.button("Anime Advisor", key="results_adviser", type="primary", on_click=ouvrir_conseiller)
+            if precedente != page:
+                regler_barre_laterale(replier=True)
             with resultats:
                 results_page.afficher()
         return
@@ -213,6 +205,26 @@ def afficher():
     with onglet_mal if depuis_mal else onglet_favoris:
         st.title(titres_pages[1] if depuis_mal else titres_pages[0])
         afficher_recommandations(depuis_mal)
+    if precedente in ("Results", "Credits"):
+        regler_barre_laterale(replier=False)
+
+
+def regler_barre_laterale(replier):
+    # Apply the transition after the destination's sidebar has mounted.
+    st.html(f"""<script>(() => {{
+        const collapsed = {str(replier).lower()};
+        const deadline = performance.now() + 2000;
+        function syncSidebar() {{
+            const sidebar = document.querySelector('[data-testid="stSidebar"]');
+            if (sidebar && sidebar.dataset.collapsed === String(collapsed)) return;
+            const selector = collapsed ? '[data-testid="stSidebarCollapseButton"] button'
+                                       : '[data-testid="stExpandSidebarButton"]';
+            const button = document.querySelector(selector);
+            if (sidebar && button) button.click();
+            else if (performance.now() < deadline) requestAnimationFrame(syncSidebar);
+        }}
+        requestAnimationFrame(syncSidebar);
+    }})();</script>""", unsafe_allow_javascript=True)
 
 
 def afficher_recommandations(depuis_mal):
@@ -249,8 +261,9 @@ def afficher_recommandations(depuis_mal):
         ouvrir_chat = st.button("Anime Advisor", type="primary")
     ouvrir_chat = st.session_state.pop("open_adviser", False) or ouvrir_chat
     st.sidebar.header("Recommendation settings")
+    reglages = st.session_state.setdefault("recommendation_settings", {})
     originalite = st.sidebar.slider(
-        "Originality · popular series to exclude", 0, 95, value=25 if audiences else 0,
+        "Originality · popular series to exclude", 0, 95, value=reglages.get("originality", 25) if audiences else 0,
         step=5, format="%d%%", disabled=not audiences, key="originality")
     st.sidebar.caption("Popularity is the MAL member count of a series’ most-followed entry. "
                        "At 0%, popularity has no effect. At 75%, methods choose from roughly "
@@ -263,7 +276,7 @@ def afficher_recommandations(depuis_mal):
         st.sidebar.caption(f"At {originalite}%, series with up to {int(plafond):,} MAL members qualify.")
     notes = charger_notes(config.ANIME_CSV, config.ANIME_CSV.stat().st_mtime_ns)
     note_min = st.sidebar.slider(
-        "Minimum community rating", 0.0, 10.0, 0.0, step=0.1, format="%.1f / 10", key="min_rating",
+        "Minimum community rating", 0.0, 10.0, reglages.get("min_rating", 0.0), step=0.1, format="%.1f / 10", key="min_rating",
         help="Uses the community score of the entry shown in the results. "
              "At 0 the filter is off. Above 0, unrated entries are excluded.")
     if note_min:
@@ -278,8 +291,10 @@ def afficher_recommandations(depuis_mal):
         st.write("Each method starts from the favourites you choose. Each favourite has equal weight, "
                  "but the methods look for different connections.")
     par_defaut = ["EASE", "Hybrid Ranker"] if "Hybrid Ranker" in disponibles else disponibles[:2]
+    par_defaut = [nom for nom in reglages.get("methods_displayed", par_defaut) if nom in disponibles]
     choix = st.sidebar.multiselect("Methods to display", disponibles, default=par_defaut, max_selections=2,
                                    key="methods_displayed")
+    reglages.update(originality=originalite, min_rating=note_min, methods_displayed=choix)
     entries = st.session_state.get("mal_entries", {}) if depuis_mal else {}
     identite = (depuis_mal, tuple(selection), tuple(sorted(entries.items())))
     if identite != st.session_state.get("adviser_profile"):
@@ -308,7 +323,9 @@ def afficher_recommandations(depuis_mal):
                "method’s own top picks. Hover for titles and scroll to zoom. Compare the neighbours "
                "around a series. Nearby points show similar series for that method. The numbers give "
                "the recommendation order calculated before the map is drawn.")
-    fond = st.checkbox("Show the rest of the catalogue", value=True, key="catalogue_background")
+    fond = st.checkbox("Show the rest of the catalogue", value=reglages.get("catalogue_background", True),
+                       key="catalogue_background")
+    reglages["catalogue_background"] = fond
     classements = []
     for nom, colonne in zip(choix, st.columns(len(choix))):
         with colonne:
